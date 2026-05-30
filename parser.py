@@ -19,6 +19,7 @@ import sys
 import urllib.request
 import zipfile
 import xml.etree.ElementTree as ET
+import unicodedata
 
 # Color Palette for Premium CLI output
 COLOR_HEADER = "\033[95m"
@@ -33,6 +34,44 @@ COLOR_UNDERLINE = "\033[4m"
 
 DEFAULT_BLOCKLIST_URL = "https://aka.ms/VulnerableDriverBlockList"
 XML_NAMESPACE = "urn:schemas-microsoft-com:sipolicy"
+
+
+def get_visual_width(s):
+    """Computes the visual column width of a string taking East Asian characters into account."""
+    width = 0
+    for char in s:
+        if unicodedata.east_asian_width(char) in ('W', 'F', 'A'):
+            width += 2
+        else:
+            width += 1
+    return width
+
+
+def pad_string(s, target_width, align='left'):
+    """Pads or truncates a string based on its visual width instead of character count."""
+    if not isinstance(s, str):
+        s = str(s)
+    current_width = get_visual_width(s)
+    if current_width == target_width:
+        return s
+    elif current_width > target_width:
+        truncated = ""
+        width_acc = 0
+        limit = target_width - 2
+        for char in s:
+            char_w = 2 if unicodedata.east_asian_width(char) in ('W', 'F', 'A') else 1
+            if width_acc + char_w > limit:
+                break
+            truncated += char
+            width_acc += char_w
+        truncated += ".."
+        width_acc += 2
+        return truncated + " " * (target_width - width_acc)
+    else:
+        padding = " " * (target_width - current_width)
+        if align == 'right':
+            return padding + s
+        return s + padding
 
 
 def get_colored_text(text, color, use_color=True):
@@ -162,36 +201,59 @@ def parse_xml_policy(xml_content, use_color=True):
         hash_val = deny.get("Hash", "")
         deny_id = deny.get("ID", "")
         
-        # Extract file/driver name from FriendlyName or ID if possible
-        # Format usually: "ASIO32.sys Hash Sha256" or "Agent64\05f052..."
-        file_name = "Unknown"
-        hash_type = "Unknown"
-        
-        if friendly_name:
-            # Parse driver name
-            parts = friendly_name.split(" Hash ")
-            if len(parts) >= 1:
+        # 1. Determine file name
+        file_name = deny.get("FileName", "")
+        if not file_name and friendly_name:
+            if "\\" in friendly_name:
+                file_name = friendly_name.split("\\")[0].strip()
+            else:
+                parts = friendly_name.split(" Hash ")
                 file_name = parts[0].strip()
-            if len(parts) >= 2:
-                hash_type = parts[1].strip()
         
-        if file_name == "Unknown" and deny_id:
-            # Fallback extract from ID e.g., ID_DENY_ASIO_32_SHA256
-            clean_id = deny_id.replace("ID_DENY_", "")
-            if "SHA256" in clean_id:
-                hash_type = "SHA256"
-            elif "SHA1" in clean_id:
-                hash_type = "SHA1"
+        # Strip subdirectory prefixes or spaces if they remained
+        if file_name:
+            file_name = os.path.basename(file_name)
             
-            # Clean trailing SHA info
+        if not file_name and deny_id:
+            # Fallback to ID
+            clean_id = deny_id.replace("ID_DENY_", "")
             driver_part = re.sub(r'_(SHA(1|256))(_PAGE)?(_\d+)?$', '', clean_id, flags=re.IGNORECASE)
             file_name = f"{driver_part.lower()}.sys"
+            
+        if not file_name:
+            file_name = "Unknown"
+            
+        # 2. Determine rule type & hash type
+        if hash_val:
+            # It's a hash block rule!
+            # Determine base hash type by hex length
+            val_len = len(hash_val)
+            if val_len == 40:
+                base_type = "SHA1"
+            elif val_len == 64:
+                base_type = "SHA256"
+            else:
+                base_type = "Unknown Hash"
+                
+            # Check for page hash
+            is_page = False
+            if "page" in friendly_name.lower() or "_page" in deny_id.lower():
+                is_page = True
+                
+            hash_type = f"{base_type} (Page)" if is_page else base_type
+            display_val = hash_val
+        else:
+            # It's a Filename/Version range block!
+            min_ver = deny.get("MinimumFileVersion", "0.0.0.0")
+            max_ver = deny.get("MaximumFileVersion", "65535.65535.65535.65535")
+            hash_type = "Version Block"
+            display_val = f"v{min_ver} - v{max_ver}"
 
         hash_blocks.append({
             "id": deny_id,
             "friendly_name": friendly_name,
             "filename": file_name,
-            "hash_value": hash_val,
+            "hash_value": display_val,
             "hash_type": hash_type
         })
 
@@ -242,11 +304,13 @@ def output_text(data, use_color=True, summary_only=False, show_all=False):
     unique_drivers = sorted(list(set(h["filename"] for h in data["hash_blocks"])))
     sha256_count = sum(1 for h in data["hash_blocks"] if "sha256" in h["hash_type"].lower())
     sha1_count = sum(1 for h in data["hash_blocks"] if "sha1" in h["hash_type"].lower())
+    version_blocks = sum(1 for h in data["hash_blocks"] if "version block" in h["hash_type"].lower())
     
     print(f"  • Total Blocked Signers/Publishers : {get_colored_text(len(data['blocked_signers']), COLOR_YELLOW, use_color)}")
-    print(f"  • Total Driver Hash Rules          : {get_colored_text(len(data['hash_blocks']), COLOR_YELLOW, use_color)}")
+    print(f"  • Total Driver File/Hash Rules     : {get_colored_text(len(data['hash_blocks']), COLOR_YELLOW, use_color)}")
     print(f"    - SHA256 Hashes                  : {sha256_count}")
     print(f"    - SHA1 Hashes                    : {sha1_count}")
+    print(f"    - Version Range Blocks           : {version_blocks}")
     print(f"  • Unique Blocked Driver Names (est): {get_colored_text(len(unique_drivers), COLOR_YELLOW, use_color)}")
     print(get_colored_text("-" * 65, COLOR_BOLD, use_color))
 
@@ -256,12 +320,12 @@ def output_text(data, use_color=True, summary_only=False, show_all=False):
     # 2. Blocked Signers
     if data["blocked_signers"]:
         print(get_colored_text(f"\n[+] Blocked Signers/Publishers ({len(data['blocked_signers'])}):", COLOR_GREEN, use_color))
-        print(f"{'Name/Subject':<45} | {'Publisher/OEM Reference':<35} | {'Restrictions'}")
+        print(f"{pad_string('Name/Subject', 45)} | {pad_string('Publisher/OEM Reference', 35)} | Restrictions")
         print("-" * 105)
         for s in sorted(data["blocked_signers"], key=lambda x: x["name"]):
-            name = s["name"][:43] + ".." if len(s["name"]) > 45 else s["name"]
-            ref = s["cert_publisher"] or s["cert_oem_id"] or "N/A"
-            ref = ref[:33] + ".." if len(ref) > 35 else ref
+            name = pad_string(s["name"], 45)
+            ref_val = s["cert_publisher"] or s["cert_oem_id"] or "N/A"
+            ref = pad_string(ref_val, 35)
             
             restr = "All Drivers"
             if s["file_restrictions"]:
@@ -270,7 +334,7 @@ def output_text(data, use_color=True, summary_only=False, show_all=False):
                 if len(files) > 2:
                     restr += f" (+{len(files)-2} more)"
             
-            print(f"{name:<45} | {ref:<35} | {restr}")
+            print(f"{name} | {ref} | {restr}")
             
     # 3. Blocked Driver Hashes
     if data["hash_blocks"]:
@@ -284,13 +348,13 @@ def output_text(data, use_color=True, summary_only=False, show_all=False):
             sample_size = 50
             is_sample = True
             
-        print(f"{'Driver/Friendly Name':<45} | {'Hash Type':<15} | {'Hash Value'}")
+        print(f"{pad_string('Driver/Friendly Name', 45)} | {pad_string('Hash Type', 15)} | Hash Value")
         print("-" * 115)
         for h in data["hash_blocks"][:sample_size]:
-            fname = h["filename"][:43] + ".." if len(h["filename"]) > 45 else h["filename"]
-            htype = h["hash_type"]
+            fname = pad_string(h["filename"], 45)
+            htype = pad_string(h["hash_type"], 15)
             hval = h["hash_value"]
-            print(f"{fname:<45} | {htype:<15} | {hval}")
+            print(f"{fname} | {htype} | {hval}")
             
         if is_sample:
             print(get_colored_text(f"\n... Showing first 50 of {len(data['hash_blocks'])} hashes. Use -a / --all to list all in text mode, or JSON/CSV formats. ...", COLOR_YELLOW, use_color))
@@ -302,13 +366,15 @@ def output_json(data, summary_only=False):
         unique_drivers = sorted(list(set(h["filename"] for h in data["hash_blocks"])))
         sha256_count = sum(1 for h in data["hash_blocks"] if "sha256" in h["hash_type"].lower())
         sha1_count = sum(1 for h in data["hash_blocks"] if "sha1" in h["hash_type"].lower())
+        version_blocks = sum(1 for h in data["hash_blocks"] if "version block" in h["hash_type"].lower())
         return json.dumps({
             "version": data["version"],
             "summary": {
                 "total_blocked_signers": len(data["blocked_signers"]),
-                "total_driver_hash_rules": len(data["hash_blocks"]),
+                "total_driver_file_rules": len(data["hash_blocks"]),
                 "sha256_hashes": sha256_count,
                 "sha1_hashes": sha1_count,
+                "version_range_blocks": version_blocks,
                 "unique_blocked_driver_names": len(unique_drivers)
             }
         }, indent=2)
@@ -329,11 +395,13 @@ def output_csv(data, summary_only=False):
         unique_drivers = sorted(list(set(h["filename"] for h in data["hash_blocks"])))
         sha256_count = sum(1 for h in data["hash_blocks"] if "sha256" in h["hash_type"].lower())
         sha1_count = sum(1 for h in data["hash_blocks"] if "sha1" in h["hash_type"].lower())
+        version_blocks = sum(1 for h in data["hash_blocks"] if "version block" in h["hash_type"].lower())
         writer.writerow(["Metric", "Value"])
         writer.writerow(["Total Blocked Signers/Publishers", len(data["blocked_signers"])])
-        writer.writerow(["Total Driver Hash Rules", len(data["hash_blocks"])])
+        writer.writerow(["Total Driver File Rules", len(data["hash_blocks"])])
         writer.writerow(["SHA256 Hashes", sha256_count])
         writer.writerow(["SHA1 Hashes", sha1_count])
+        writer.writerow(["Version Range Blocks", version_blocks])
         writer.writerow(["Unique Blocked Driver Names (est)", len(unique_drivers)])
         return output.getvalue()
     
