@@ -1,0 +1,6 @@
+.venv/
+*.cpp
+*.pyc
+__pycache__/
+*.pyo
+*.pyd
